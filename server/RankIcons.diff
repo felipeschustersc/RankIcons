@@ -1,0 +1,423 @@
+diff --git a/aCis_datapack/data/xml/rankIcons.xml b/aCis_datapack/data/xml/rankIcons.xml
+new file mode 100644
+index 00000000..3a00d00f
+--- /dev/null
++++ b/aCis_datapack/data/xml/rankIcons.xml
+@@ -0,0 +1,22 @@
++<?xml version='1.0' encoding='utf-8'?>
++<!--
++	Rank icons: an icon above the name of the top 3 players of each ranking (PvP, PK, level and online time), drawn by the client RankIcons.dll and seen by every player.
++	Reload in game with //reload rankicons (it also refreshes the ranking at once).
++
++	settings
++		enabled : true / false.
++		refresh : minutes between two ranking refreshes. Online players are ranked with their current values, offline players with the values stored in the database.
++		excludeGM : true = only players with access level 0 are ranked.
++
++	rank : one line per ranking. Without a line (or with enabled="false") the ranking isn't used.
++		type : PVP (pvp kills), PK (pk kills), LEVEL (level, then experience: of two players of the same level, the one with more experience is first), ONLINE (total online time).
++		min : the minimum value to be ranked: kills for PVP and PK, level for LEVEL, minutes for ONLINE. Default 1.
++-->
++<list>
++	<settings enabled="true" refresh="5" excludeGM="true"/>
++
++	<rank type="PVP" enabled="true" min="1"/>
++	<rank type="PK" enabled="true" min="1"/>
++	<rank type="LEVEL" enabled="true" min="1"/>
++	<rank type="ONLINE" enabled="true" min="60"/>
++</list>
+diff --git a/aCis_gameserver/java/net/sf/l2j/gameserver/GameServer.java b/aCis_gameserver/java/net/sf/l2j/gameserver/GameServer.java
+index bf24b43b..2615564d 100644
+--- a/aCis_gameserver/java/net/sf/l2j/gameserver/GameServer.java
++++ b/aCis_gameserver/java/net/sf/l2j/gameserver/GameServer.java
+@@ -35,6 +35,7 @@ import net.sf.l2j.gameserver.data.manager.LotteryManager;
+ import net.sf.l2j.gameserver.data.manager.PartyMatchRoomManager;
+ import net.sf.l2j.gameserver.data.manager.PetitionManager;
+ import net.sf.l2j.gameserver.data.manager.RaidPointManager;
++import net.sf.l2j.gameserver.data.manager.RankIconManager;
+ import net.sf.l2j.gameserver.data.manager.SevenSignsManager;
+ import net.sf.l2j.gameserver.data.manager.SpawnManager;
+ import net.sf.l2j.gameserver.data.manager.ZoneManager;
+@@ -180,6 +181,7 @@ public class GameServer
+ 		PlayerLevelData.getInstance();
+ 		PartyMatchRoomManager.getInstance();
+ 		RaidPointManager.getInstance();
++		RankIconManager.getInstance();
+ 		HealSpsData.getInstance();
+ 		RestartPointData.getInstance();
+ 		
+diff --git a/aCis_gameserver/java/net/sf/l2j/gameserver/data/manager/RankIconManager.java b/aCis_gameserver/java/net/sf/l2j/gameserver/data/manager/RankIconManager.java
+new file mode 100644
+index 00000000..5b9051d0
+--- /dev/null
++++ b/aCis_gameserver/java/net/sf/l2j/gameserver/data/manager/RankIconManager.java
+@@ -0,0 +1,259 @@
++package net.sf.l2j.gameserver.data.manager;
++
++import java.nio.file.Path;
++import java.sql.Connection;
++import java.sql.PreparedStatement;
++import java.sql.ResultSet;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.EnumMap;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ScheduledFuture;
++
++import net.sf.l2j.commons.data.StatSet;
++import net.sf.l2j.commons.data.xml.IXmlReader;
++import net.sf.l2j.commons.pool.ConnectionPool;
++import net.sf.l2j.commons.pool.ThreadPool;
++
++import net.sf.l2j.gameserver.model.World;
++import net.sf.l2j.gameserver.model.actor.Player;
++import net.sf.l2j.gameserver.network.serverpackets.ExRankIcons;
++
++import org.w3c.dom.Document;
++
++/**
++ * Loads the rank icon settings (rankIcons.xml) and keeps the top 3 players of each {@link RankType}. The ranking is sent to every client, where RankIcons.dll draws an icon above the
++ * name of those players.<br>
++ * <br>
++ * The ranking is refreshed every {@code refresh} minutes: the best players are read from the database, then the values of the online players replace their database values (the
++ * database is only updated when a player is stored). The clients receive the ranking on enter world, and again when it changes.
++ */
++public class RankIconManager implements IXmlReader
++{
++	public enum RankType
++	{
++		PVP("pvpkills", "pvpkills DESC"),
++		PK("pkkills", "pkkills DESC"),
++		LEVEL("level", "level DESC, exp DESC"),
++		ONLINE("onlinetime", "onlinetime DESC");
++
++		private final String _column;
++		private final String _order;
++
++		private RankType(String column, String order)
++		{
++			_column = column;
++			_order = order;
++		}
++	}
++
++	/**
++	 * A ranked player.
++	 * @param objectId : The objectId of the player.
++	 * @param name : The name of the player.
++	 * @param value : The ranked value (kills, level or seconds online).
++	 * @param exp : The experience, used to order players of the same level.
++	 */
++	private record Candidate(int objectId, String name, long value, long exp)
++	{
++	}
++
++	/**
++	 * An icon to draw.
++	 * @param name : The name of the player.
++	 * @param type : The {@link RankType} of the icon.
++	 * @param rank : The rank of the player, from 1 to 3.
++	 */
++	public record RankIcon(String name, RankType type, int rank)
++	{
++	}
++
++	public static final int MAX_RANK = 3;
++
++	// Players read from the database for each type; online players are added on top of them.
++	private static final int DATABASE_LIMIT = 10;
++
++	private static final Comparator<Candidate> ORDER = Comparator.comparingLong(Candidate::value).reversed().thenComparing(Comparator.comparingLong(Candidate::exp).reversed()).thenComparingInt(Candidate::objectId);
++
++	private final Map<RankType, Long> _minValues = new EnumMap<>(RankType.class);
++
++	private boolean _isEnabled;
++	private int _refreshMinutes;
++	private boolean _excludeGm;
++
++	private ScheduledFuture<?> _refreshTask;
++	private volatile List<RankIcon> _icons = List.of();
++	private volatile ExRankIcons _packet = new ExRankIcons(List.of());
++
++	protected RankIconManager()
++	{
++		load();
++	}
++
++	@Override
++	public void load()
++	{
++		parseFile("./data/xml/rankIcons.xml");
++		LOGGER.info("Loaded rank icons settings: {} types, refreshed every {} minutes.", _minValues.size(), _refreshMinutes);
++
++		refresh();
++
++		if (_refreshTask != null)
++			_refreshTask.cancel(false);
++
++		if (_isEnabled)
++		{
++			final long period = _refreshMinutes * 60000L;
++			_refreshTask = ThreadPool.scheduleAtFixedRate(this::refresh, period, period);
++		}
++	}
++
++	@Override
++	public void parseDocument(Document doc, Path path)
++	{
++		forEach(doc, "list", listNode ->
++		{
++			forEach(listNode, "settings", settingsNode ->
++			{
++				final StatSet set = parseAttributes(settingsNode);
++				_isEnabled = set.getBool("enabled", true);
++				_refreshMinutes = Math.max(1, set.getInteger("refresh", 5));
++				_excludeGm = set.getBool("excludeGM", true);
++			});
++			forEach(listNode, "rank", rankNode ->
++			{
++				final StatSet set = parseAttributes(rankNode);
++				final RankType type;
++				try
++				{
++					type = RankType.valueOf(set.getString("type", "").trim().toUpperCase());
++				}
++				catch (IllegalArgumentException e)
++				{
++					LOGGER.warn("Unknown rank icon type: {}.", set.getString("type", ""));
++					return;
++				}
++
++				if (set.getBool("enabled", true))
++				{
++					long min = Math.max(1, set.getLong("min", 1));
++
++					// The online time is set in minutes, and stored in seconds.
++					if (type == RankType.ONLINE)
++						min *= 60;
++
++					_minValues.put(type, min);
++				}
++			});
++		});
++	}
++
++	public void reload()
++	{
++		_minValues.clear();
++		load();
++	}
++
++	/**
++	 * Compute the ranking again, and send it to every online {@link Player} if it changed.
++	 */
++	public synchronized void refresh()
++	{
++		final List<RankIcon> icons = new ArrayList<>();
++		if (_isEnabled)
++		{
++			for (Map.Entry<RankType, Long> entry : _minValues.entrySet())
++			{
++				final List<Candidate> top = getTop(entry.getKey(), entry.getValue());
++				for (int i = 0; i < top.size(); i++)
++					icons.add(new RankIcon(top.get(i).name(), entry.getKey(), i + 1));
++			}
++		}
++
++		if (icons.equals(_icons))
++			return;
++
++		_icons = List.copyOf(icons);
++		_packet = new ExRankIcons(_icons);
++
++		for (Player player : World.getInstance().getPlayers())
++			player.sendPacket(_packet);
++	}
++
++	/**
++	 * @param type : The {@link RankType} to rank.
++	 * @param min : The minimum value to be ranked.
++	 * @return The best players of the {@link RankType}, at most {@link #MAX_RANK}.
++	 */
++	private List<Candidate> getTop(RankType type, long min)
++	{
++		final Map<Integer, Candidate> candidates = new HashMap<>();
++
++		final String query = "SELECT obj_Id, char_name, " + type._column + ", exp FROM characters WHERE " + ((_excludeGm) ? "accesslevel = 0" : "accesslevel >= 0") + " ORDER BY " + type._order + " LIMIT " + DATABASE_LIMIT;
++		try (Connection con = ConnectionPool.getConnection();
++			PreparedStatement ps = con.prepareStatement(query);
++			ResultSet rs = ps.executeQuery())
++		{
++			while (rs.next())
++				candidates.put(rs.getInt("obj_Id"), new Candidate(rs.getInt("obj_Id"), rs.getString("char_name"), rs.getLong(type._column), rs.getLong("exp")));
++		}
++		catch (Exception e)
++		{
++			LOGGER.error("Couldn't load the {} rank.", e, type);
++		}
++
++		// The values of online players are newer than the database ones.
++		for (Player player : World.getInstance().getPlayers())
++		{
++			final int accessLevel = player.getAccessLevel().getLevel();
++			if (accessLevel < 0 || (_excludeGm && accessLevel > 0))
++			{
++				candidates.remove(player.getObjectId());
++				continue;
++			}
++			candidates.put(player.getObjectId(), new Candidate(player.getObjectId(), player.getName(), getValue(player, type), player.getStatus().getExp()));
++		}
++
++		return candidates.values().stream().filter(c -> c.value() >= min).sorted(ORDER).limit(MAX_RANK).toList();
++	}
++
++	private static long getValue(Player player, RankType type)
++	{
++		return switch (type)
++		{
++			case PVP -> player.getPvpKills();
++			case PK -> player.getPkKills();
++			case LEVEL -> player.getStatus().getLevel();
++			case ONLINE -> player.getTotalOnlineTime();
++		};
++	}
++
++	/**
++	 * Send the ranking to the {@link Player} entering the world.
++	 * @param player : The {@link Player} entering the world.
++	 */
++	public void onEnterWorld(Player player)
++	{
++		player.sendPacket(_packet);
++	}
++
++	/**
++	 * @return The icons drawn right now.
++	 */
++	public List<RankIcon> getIcons()
++	{
++		return _icons;
++	}
++
++	public static RankIconManager getInstance()
++	{
++		return SingletonHolder.INSTANCE;
++	}
++
++	private static class SingletonHolder
++	{
++		protected static final RankIconManager INSTANCE = new RankIconManager();
++	}
++}
+diff --git a/aCis_gameserver/java/net/sf/l2j/gameserver/handler/admincommandhandlers/AdminReload.java b/aCis_gameserver/java/net/sf/l2j/gameserver/handler/admincommandhandlers/AdminReload.java
+index 795df291..3420159e 100644
+--- a/aCis_gameserver/java/net/sf/l2j/gameserver/handler/admincommandhandlers/AdminReload.java
++++ b/aCis_gameserver/java/net/sf/l2j/gameserver/handler/admincommandhandlers/AdminReload.java
+@@ -9,6 +9,7 @@ import net.sf.l2j.gameserver.data.cache.HtmCache;
+ import net.sf.l2j.gameserver.data.manager.BuyListManager;
+ import net.sf.l2j.gameserver.data.manager.CursedWeaponManager;
+ import net.sf.l2j.gameserver.data.manager.ZoneManager;
++import net.sf.l2j.gameserver.data.manager.RankIconManager;
+ import net.sf.l2j.gameserver.data.xml.AdminData;
+ import net.sf.l2j.gameserver.data.xml.AnnouncementData;
+ import net.sf.l2j.gameserver.data.xml.BoatData;
+@@ -112,6 +113,11 @@ public class AdminReload implements IAdminCommandHandler
+ 					ScriptData.getInstance().reload();
+ 					player.sendMessage("Scripts have been reloaded.");
+ 				}
++				else if (type.startsWith("rankicons"))
++				{
++					RankIconManager.getInstance().reload();
++					player.sendMessage("Rank icons settings have been reloaded, the ranking has been refreshed.");
++				}
+ 				else if (type.startsWith("skill"))
+ 				{
+ 					SkillTable.getInstance().reload();
+diff --git a/aCis_gameserver/java/net/sf/l2j/gameserver/model/actor/Player.java b/aCis_gameserver/java/net/sf/l2j/gameserver/model/actor/Player.java
+index f5a1be5f..fb95ced8 100644
+--- a/aCis_gameserver/java/net/sf/l2j/gameserver/model/actor/Player.java
++++ b/aCis_gameserver/java/net/sf/l2j/gameserver/model/actor/Player.java
+@@ -1501,6 +1501,18 @@ public final class Player extends Playable
+ 		_onlineBeginTime = System.currentTimeMillis();
+ 	}
+ 	
++	/**
++	 * @return The total online time of this {@link Player}, in seconds, the current session included.
++	 */
++	public long getTotalOnlineTime()
++	{
++		long totalOnlineTime = _onlineTime;
++		if (_onlineBeginTime > 0)
++			totalOnlineTime += (System.currentTimeMillis() - _onlineBeginTime) / 1000;
++		
++		return totalOnlineTime;
++	}
++	
+ 	@Override
+ 	public PcInventory getInventory()
+ 	{
+diff --git a/aCis_gameserver/java/net/sf/l2j/gameserver/network/clientpackets/EnterWorld.java b/aCis_gameserver/java/net/sf/l2j/gameserver/network/clientpackets/EnterWorld.java
+index c98cbdfb..887fca3c 100644
+--- a/aCis_gameserver/java/net/sf/l2j/gameserver/network/clientpackets/EnterWorld.java
++++ b/aCis_gameserver/java/net/sf/l2j/gameserver/network/clientpackets/EnterWorld.java
+@@ -9,6 +9,7 @@ import net.sf.l2j.gameserver.data.manager.CastleManager;
+ import net.sf.l2j.gameserver.data.manager.ClanHallManager;
+ import net.sf.l2j.gameserver.data.manager.CoupleManager;
+ import net.sf.l2j.gameserver.data.manager.PetitionManager;
++import net.sf.l2j.gameserver.data.manager.RankIconManager;
+ import net.sf.l2j.gameserver.data.manager.SevenSignsManager;
+ import net.sf.l2j.gameserver.data.xml.AdminData;
+ import net.sf.l2j.gameserver.data.xml.AnnouncementData;
+@@ -257,6 +258,8 @@ public class EnterWorld extends L2GameClientPacket
+ 		
+ 		sendPacket(new SkillCoolTime(player));
+ 		
++		RankIconManager.getInstance().onEnterWorld(player);
++		
+ 		// If player logs back in a stadium, port him in nearest town.
+ 		if (Olympiad.getInstance().playerInStadia(player))
+ 			player.teleportTo(RestartType.TOWN);
+diff --git a/aCis_gameserver/java/net/sf/l2j/gameserver/network/serverpackets/ExRankIcons.java b/aCis_gameserver/java/net/sf/l2j/gameserver/network/serverpackets/ExRankIcons.java
+new file mode 100644
+index 00000000..96c3e7e5
+--- /dev/null
++++ b/aCis_gameserver/java/net/sf/l2j/gameserver/network/serverpackets/ExRankIcons.java
+@@ -0,0 +1,36 @@
++package net.sf.l2j.gameserver.network.serverpackets;
++
++import java.util.List;
++
++import net.sf.l2j.gameserver.data.manager.RankIconManager.RankIcon;
++
++/**
++ * Custom packet, read by the client RankIcons.dll (it never reaches the client engine). Holds the whole ranking: the icons to draw above the name of the ranked players.
++ */
++public class ExRankIcons extends L2GameServerPacket
++{
++	private static final int TAG = 0x43494B52; // "RKIC"
++
++	private final List<RankIcon> _icons;
++
++	public ExRankIcons(List<RankIcon> icons)
++	{
++		_icons = icons;
++	}
++
++	@Override
++	protected void writeImpl()
++	{
++		writeC(0xfe);
++		writeH(0xa1);
++		writeD(TAG);
++
++		writeC(_icons.size());
++		for (RankIcon icon : _icons)
++		{
++			writeS(icon.name());
++			writeC(icon.type().ordinal());
++			writeC(icon.rank());
++		}
++	}
++}
