@@ -91,6 +91,7 @@ static DWORD g_lastIni;
 
 static struct
 {
+    int enabled;                     // 0 = no icons (the packet is still consumed: the engine has no handler for it)
     int log;
     int layout;                      // 0 = stacked, 1 = side by side
     int offsetX, offsetY;
@@ -136,6 +137,7 @@ static void LoadConfig(void)
     static const char* names[TYPES] = { "pvp", "pk", "level", "online" };
     char order[128];
 
+    cfg.enabled   = IniInt("Enabled", 1);
     cfg.log       = IniInt("Log", 0);
     cfg.layout    = IniInt("Layout", 0);
     cfg.offsetX   = IniInt("OffsetX", 0);
@@ -272,7 +274,9 @@ static void THISCALL HkDrawTargetName(void* canvas, void* sceneNode, void* ri, f
                                       uint32_t color, void* user, int type, int font, uint32_t extra)
 {
     g_curActive = 0;
-    if (user && g_count > 0)
+    DWORD now = GetTickCount();
+    if (now - g_lastIni > 2000) { g_lastIni = now; LoadConfig(); }   // live tuning of the ini
+    if (cfg.enabled && user && g_count > 0)
     {
         const wchar_t* name = pUserGetName(user);
         if (name && name[0])
@@ -307,9 +311,6 @@ static uint32_t THISCALL HkDrawText(void* canvas, int x, int y, uint32_t color, 
     if (!g_curActive || !text || _wcsicmp(text, g_cur.name))
         return ret;
     g_curActive = 0;   // once per name
-
-    DWORD now = GetTickCount();
-    if (now - g_lastIni > 2000) { g_lastIni = now; LoadConfig(); }   // live tuning of the ini
 
     if (!g_texDone) LoadTextures();
     DrawIcons(canvas, x, y, text, font);
@@ -457,7 +458,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         if (slash) slash[1] = 0;
         snprintf(g_ini, sizeof(g_ini), "%sRankIcons.ini", g_dir);
         LoadConfig();
-        if (!IniInt("Enabled", 1)) { Log("disabled in RankIcons.ini"); return TRUE; }
+        // Enabled=0 only hides the icons: the hooks go in anyway, because the server still sends ExRankIcons
+        // (0xFE 0xA1), which the engine has no handler for (it would call a null pointer: critical error).
+        if (!cfg.enabled) Log("icons disabled in RankIcons.ini");
         CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
     }
     return TRUE;

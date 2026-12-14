@@ -132,7 +132,7 @@ Depois de editar, use **`//reload rankicons`** no jogo: a configuração é reli
 
 | Chave | Significado |
 |---|---|
-| `Enabled` | `0` desliga os ícones neste cliente. |
+| `Enabled` | `0` esconde os ícones neste cliente (relido a cada 2 segundos). O pacote do ranking continua sendo tratado pela DLL, então o login funciona normalmente. |
 | `Order` | Rankings mostrados, do nome para cima (ou da esquerda para a direita com `Layout=1`). Tire um da lista para escondê-lo. Padrão `PvP,PK,Level,Online`. |
 | `Layout` | `0` = ícones empilhados acima do nome, `1` = lado a lado. |
 | `OffsetX`, `OffsetY` | Posição dos ícones, em pixels (`OffsetY` maior desce os ícones). |

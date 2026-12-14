@@ -132,7 +132,7 @@ After editing, run **`//reload rankicons`** in game: the settings are read again
 
 | Key | Meaning |
 |---|---|
-| `Enabled` | `0` turns the icons off on this client. |
+| `Enabled` | `0` hides the icons on this client (read again every 2 seconds). The ranking packet is still handled by the DLL, so logging in works as usual. |
 | `Order` | Rankings shown, from the name upward (or from left to right with `Layout=1`). Leave one out to hide it. Default `PvP,PK,Level,Online`. |
 | `Layout` | `0` = icons stacked above the name, `1` = side by side. |
 | `OffsetX`, `OffsetY` | Position of the icons, in pixels (a higher `OffsetY` moves them down). |
