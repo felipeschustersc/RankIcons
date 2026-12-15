@@ -99,6 +99,7 @@ Compile the gameserver. Then copy `rankIcons.xml` to `gameserver/data/xml/` on y
    - The script keeps a copy as `l2.exe.bak`.
    - It changes nothing if the import is already there.
    - It also works on an `l2.exe` that already imports `ArmorGlow.dll`.
+   - On the original `l2.exe`, whose last section (`.rsrc`) is read only, the script adds a new section (`.rimp`) for the import table.
    - Give your players the patched `l2.exe` together with the DLL: without it, the game doesn't start.
 
 You can also load `RankIcons.dll` with any DLL loader your client already has. No function needs to be called; loading it is enough.
@@ -198,6 +199,8 @@ If no icon shows up, check that:
 - the server has ranked players: with `excludeGM="true"`, GMs are left out; each ranking has a minimum (`min`);
 - the `ranking received` line is in the log with more than 0 players;
 - `l2.exe` imports `RankIcons.dll`: the log file must exist.
+
+A Critical Error in `UNetworkHandler::Tick` when entering the game means the server sent the ranking packet and the DLL was not loaded: without it, the client can't handle that packet. Install the DLL (step 2 above) or turn off sending on the server.
 
 ---
 
